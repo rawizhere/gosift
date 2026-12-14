@@ -1,6 +1,6 @@
 module github.com/rawizhere/gosift
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/bogdanfinn/fhttp v0.6.9
