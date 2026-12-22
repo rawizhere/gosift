@@ -1,9 +1,6 @@
 # syntax=docker/dockerfile:1
-ARG GO_VERSION=1.27
-ARG ALPINE_VERSION=3.21
-
 # ---- build ----
-FROM golang:${GO_VERSION}-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 RUN apk add --no-cache git ca-certificates tzdata
 
@@ -18,9 +15,12 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -trimpath -o /gosift ./cmd/app
 
 # ---- runtime ----
-FROM alpine:${ALPINE_VERSION}
+FROM alpine:3.25
 
-RUN apk add --no-cache ca-certificates tzdata && \
+# changes on every CI build so apk upgrade is never served from cache
+ARG CACHEBUST=1
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates tzdata && \
     addgroup -S app && adduser -S app -G app && \
     mkdir -p /data && chown app:app /data
 
