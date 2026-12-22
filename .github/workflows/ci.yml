@@ -40,7 +40,7 @@ jobs:
       - name: build
         run: go build ./...
       - name: test
-        run: go test ./...
+        run: go test -race ./...
 
   vulnerability-scan:
     runs-on: ubuntu-latest
@@ -94,8 +94,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: gosift-ci:scan
-          # rerun apk upgrade on every build instead of reusing a cached layer
-          no-cache-filters: runtime
+          build-args: |
+            CACHEBUST=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: scan image for vulnerabilities
@@ -116,6 +116,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            CACHEBUST=${{ github.sha }}
           cache-from: type=gha
           provenance: true
       - name: attest image provenance

@@ -15,8 +15,10 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -trimpath -o /gosift ./cmd/app
 
 # ---- runtime ----
-FROM alpine:3.25 AS runtime
+FROM alpine:3.25
 
+# changes on every CI build so apk upgrade is never served from cache
+ARG CACHEBUST=1
 RUN apk upgrade --no-cache && \
     apk add --no-cache ca-certificates tzdata && \
     addgroup -S app && adduser -S app -G app && \
