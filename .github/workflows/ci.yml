@@ -39,6 +39,8 @@ jobs:
           args: --timeout=5m
       - name: build
         run: go build ./...
+      - name: test
+        run: go test ./...
 
   vulnerability-scan:
     runs-on: ubuntu-latest
@@ -92,6 +94,8 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: gosift-ci:scan
+          # rerun apk upgrade on every build instead of reusing a cached layer
+          no-cache-filters: runtime
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: scan image for vulnerabilities
