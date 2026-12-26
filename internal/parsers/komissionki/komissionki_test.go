@@ -120,8 +120,8 @@ func TestSearchScansFeedUntilSince(t *testing.T) {
 }
 
 func TestToOfferTitleFallsBackToName(t *testing.T) {
-	o := toOffer("https://komissionki.ru", "", apiItem{Name: " Pixel "})
-	if o.Title != "Pixel" {
+	o, ok := toOffer("https://komissionki.ru", "", apiItem{Name: " Pixel ", Price: json.RawMessage("1")})
+	if !ok || o.Title != "Pixel" {
 		t.Errorf("title = %q", o.Title)
 	}
 }
@@ -132,13 +132,13 @@ func TestToOfferDescriptionAndImages(t *testing.T) {
 		BarcodeShopUniq: "key-1",
 		Name:            "Ноутбук  MacBook Pro",
 		Description:     "  в комплекте коробка, чехол  ",
-		Price:           "109990",
+		Price:           json.RawMessage("109990"),
 		City:            []apiCity{{Name: "Москва"}},
 		Category:        apiCategory{Code: "noutbuki"},
 		PhotosResized:   map[string]int{"p1": 0},
 	}
-	o := toOffer("https://komissionki.ru", "https://c.example.com", item)
-	if o.Description != "в комплекте коробка, чехол" {
+	o, ok := toOffer("https://komissionki.ru", "https://c.example.com", item)
+	if !ok || o.Description != "в комплекте коробка, чехол" {
 		t.Errorf("description = %q", o.Description)
 	}
 	if len(o.Images) != 1 || !strings.HasSuffix(o.Images[0], "/p1/p1_XL.webp") {
@@ -202,17 +202,94 @@ func TestSearchLive(t *testing.T) {
 	}
 }
 
-func TestRuleCategoryParams(t *testing.T) {
-	if cat, parent := ruleCategoryParams(""); cat != "" || parent {
-		t.Fatalf("empty path: got %q %v", cat, parent)
+func localParser(t *testing.T, h http.HandlerFunc) *Parser {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	hc, err := httpclient.New(&config.Config{ParseInterval: time.Hour, ParseTimeout: time.Second, StoreRPS: 1000}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if cat, parent := ruleCategoryParams("parent:37"); cat != "37" || !parent {
-		t.Fatalf("parent path: got %q %v", cat, parent)
+	return New(hc, srv.URL+"/", srv.URL, "")
+}
+
+func TestSearchCategoryAndInvalidItems(t *testing.T) {
+	p := localParser(t, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("category") != "37" || q.Get("isParentCategory") != "1" {
+			t.Errorf("params=%v", q)
+		}
+		_, _ = w.Write([]byte(`{"data":{"data":[{"price":"broken"},{},{"price":null},{"price":10,"code":"item","category":{"code":"phones"}},{"price":"20","updatedAt":"2025-01-02T00:00:00Z"}]}}`))
+	})
+	ref := models.CategoryRef{IsParent: true, ID: 37, Title: "Телефоны: новые"}
+	got, err := p.Search(t.Context(), models.Rule{Category: ref.Encode()}, parser.SearchOptions{Since: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)})
+	if err != nil || len(got) != 2 || got[0].URL != p.baseURL+"/catalog/phones/item/" {
+		t.Fatalf("offers=%v err=%v", got, err)
 	}
-	if cat, parent := ruleCategoryParams("child:45"); cat != "45" || parent {
-		t.Fatalf("child path: got %q %v", cat, parent)
+}
+
+func TestCategoryCache(t *testing.T) {
+	calls := 0
+	p := localParser(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = w.Write([]byte(`{"data":[{"id":7}]}`))
+	})
+	for i := range 3 {
+		if i == 2 {
+			p.categoriesUntil = time.Now().Add(-time.Second)
+		}
+		cats, err := p.Categories(t.Context())
+		if err != nil || len(cats) != 1 || cats[0].ID != 7 {
+			t.Fatalf("cats=%v err=%v", cats, err)
+		}
+		cats[0].ID = 0
 	}
-	if cat, parent := ruleCategoryParams("garbage"); cat != "" || parent {
-		t.Fatalf("garbage path: got %q %v", cat, parent)
+	if calls != 2 {
+		t.Fatalf("requests=%d", calls)
+	}
+}
+
+func TestPaginationRefresh(t *testing.T) {
+	for _, refresh := range []bool{false, true} {
+		calls := 0
+		p := localParser(t, func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if r.URL.Query().Get("page") == "1" {
+				items := make([]map[string]int, pageSize)
+				for i := range items {
+					items[i] = map[string]int{"price": 10}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"data": items, "sa": strconv.Itoa(calls)}})
+				return
+			}
+			if refresh && r.URL.Query().Get("sa") == "1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"data":[]}}`))
+		})
+		offers, err := p.Search(t.Context(), models.Rule{}, parser.SearchOptions{})
+		want := 2
+		if refresh {
+			want = 4
+		}
+		if err != nil || len(offers) != pageSize || calls != want {
+			t.Fatalf("refresh=%t calls=%d offers=%d err=%v", refresh, calls, len(offers), err)
+		}
+	}
+}
+
+func TestOfferKeyFallsBackToID(t *testing.T) {
+	item := apiItem{ID: 42, Price: json.RawMessage("100"), Title: "Original"}
+	for _, title := range []string{"Original", "Renamed"} {
+		item.Title = title
+		offer, ok := toOffer("https://example.org", "", item)
+		if !ok || offer.Key != "42" {
+			t.Fatalf("key=%q ok=%v", offer.Key, ok)
+		}
+	}
+	item.BarcodeShopUniq = "barcode"
+	if o, ok := toOffer("https://example.org", "", item); !ok || o.Key != "barcode" {
+		t.Fatal(o.Key)
 	}
 }

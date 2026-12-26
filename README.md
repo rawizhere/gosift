@@ -39,7 +39,7 @@ All configuration is handled via environment variables (see `.env.example`):
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot API token (required) | — |
 | `TELEGRAM_ALLOWED_USERS` | Comma-separated allowed user IDs (empty = anyone) | — |
-| `DB_PATH` | Path to SQLite database file | `/data/gosift.db` |
+| `DB_PATH` | Path to SQLite database file (`./gosift.db` for local dev, `/data/gosift.db` in Docker) | `/data/gosift.db` |
 | `LOG_LEVEL` | Log level (`debug`, `info`, `warn`, `error`) | `info` |
 | `LOG_FORMAT` | Log format (`text`, `json`) | `text` |
 | `PARSE_INTERVAL` | Scheduler parse interval | `15m` |

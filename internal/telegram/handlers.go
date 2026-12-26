@@ -3,7 +3,6 @@ package telegram
 import (
 	"context"
 	"fmt"
-	"html"
 	"strconv"
 	"strings"
 
@@ -14,13 +13,18 @@ import (
 )
 
 func (b *Bot) handleMessage(ctx context.Context, msg *telego.Message) {
+	if msg == nil || msg.From == nil {
+		return
+	}
 	if !b.allowedUser(msg.From.ID) {
 		b.send(ctx, msg.Chat.ID, "Доступ запрещён.")
 		return
 	}
 	text := strings.TrimSpace(msg.Text)
 	if strings.HasPrefix(text, "/") {
-		_ = b.repo.DeleteDialogState(ctx, msg.Chat.ID)
+		if err := b.repo.DeleteDialogState(ctx, msg.Chat.ID, msg.From.ID); err != nil {
+			b.log.Warn("delete dialog state", "chat", msg.Chat.ID, "user", msg.From.ID, "error", err)
+		}
 		b.handleCommand(ctx, msg, text)
 		return
 	}
@@ -29,6 +33,7 @@ func (b *Bot) handleMessage(ctx context.Context, msg *telego.Message) {
 
 func (b *Bot) handleCommand(ctx context.Context, msg *telego.Message, text string) {
 	cmd, arg, _ := strings.Cut(text, " ")
+	cmd, _, _ = strings.Cut(cmd, "@")
 	cmd = strings.ToLower(cmd)
 
 	switch cmd {
@@ -67,8 +72,8 @@ func (b *Bot) cmdHelp(ctx context.Context, msg *telego.Message) {
 }
 
 func (b *Bot) cmdSettings(ctx context.Context, msg *telego.Message) {
-	text := fmt.Sprintf("Интервал парсинга: %s\nПауза между запросами: %s\nМагазины: %s",
-		b.cfg.ParseInterval, b.cfg.ParseJitter, strings.Join(b.stores, ", "))
+	text := fmt.Sprintf("Интервал парсинга: %s\nРазброс запуска: %s\nЛимит запросов: %.2g req/s\nМагазины: %s",
+		b.cfg.ParseInterval, b.cfg.ParseJitter, b.cfg.StoreRPS, strings.Join(b.stores, ", "))
 	if len(b.stores) == 0 {
 		text = "Магазины не подключены."
 	}
@@ -76,14 +81,18 @@ func (b *Bot) cmdSettings(ctx context.Context, msg *telego.Message) {
 }
 
 func (b *Bot) cmdList(ctx context.Context, msg *telego.Message) {
-	rules, err := b.repo.ListRulesByUser(ctx, msg.From.ID)
+	b.listRules(ctx, msg.Chat.ID, msg.From.ID)
+}
+
+func (b *Bot) listRules(ctx context.Context, chatID, userID int64) {
+	rules, err := b.repo.ListRulesByUserInChat(ctx, userID, chatID)
 	if err != nil {
 		b.log.Error("list rules", "error", err)
-		b.send(ctx, msg.Chat.ID, "Ошибка при чтении правил.")
+		b.send(ctx, chatID, "Ошибка при чтении правил.")
 		return
 	}
 	if len(rules) == 0 {
-		b.send(ctx, msg.Chat.ID, "Правил нет. Добавь через /add.")
+		b.send(ctx, chatID, "Правил нет. Добавь через /add.")
 		return
 	}
 	var sb strings.Builder
@@ -93,12 +102,12 @@ func (b *Bot) cmdList(ctx context.Context, msg *telego.Message) {
 			status = "выкл"
 		}
 		scope := ""
-		if r.Category != "" {
-			scope = " [" + categoryTitle(r.Category) + "]"
+		if ref, ok := models.ParseCategoryRef(r.Category); ok {
+			scope = " [" + ref.DisplayTitle() + "]"
 		}
-		fmt.Fprintf(&sb, "%d. %s%s [%s] (%s)\n", r.ID, html.EscapeString(r.Query), scope, status, html.EscapeString(r.City))
+		fmt.Fprintf(&sb, "%d. %s%s [%s] (%s)\n", r.ID, r.Query, scope, status, r.City)
 	}
-	b.send(ctx, msg.Chat.ID, sb.String())
+	b.send(ctx, chatID, sb.String())
 }
 
 func (b *Bot) cmdRemove(ctx context.Context, msg *telego.Message, arg string) {
@@ -133,10 +142,12 @@ func (b *Bot) cmdToggle(ctx context.Context, msg *telego.Message, cmd, arg strin
 }
 
 func (b *Bot) send(ctx context.Context, chatID int64, text string) {
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
+	if _, err := b.bot.SendMessage(ctx, &telego.SendMessageParams{
 		ChatID: telego.ChatID{ID: chatID},
 		Text:   text,
-	})
+	}); err != nil {
+		b.log.Warn("send message", "chat", chatID, "error", err)
+	}
 }
 
 func userFromMessage(msg *telego.Message) models.User {
@@ -150,7 +161,7 @@ func userFromMessage(msg *telego.Message) models.User {
 
 // showMenu renders the main menu.
 func (b *Bot) showMenu(ctx context.Context, chatID int64) {
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
+	if _, err := b.bot.SendMessage(ctx, &telego.SendMessageParams{
 		ChatID: telego.ChatID{ID: chatID},
 		Text:   "Меню:",
 		ReplyMarkup: te.InlineKeyboard(
@@ -158,5 +169,7 @@ func (b *Bot) showMenu(ctx context.Context, chatID int64) {
 			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "📋 Мои правила", CallbackData: "menu:list"}),
 			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "✏️ Изменить", CallbackData: "menu:edit"}),
 		),
-	})
+	}); err != nil {
+		b.log.Warn("send menu", "chat", chatID, "error", err)
+	}
 }

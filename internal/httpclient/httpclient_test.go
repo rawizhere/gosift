@@ -2,11 +2,17 @@ package httpclient
 
 import (
 	"context"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	fhttp "github.com/bogdanfinn/fhttp"
 
 	"github.com/rawizhere/gosift/internal/config"
 )
@@ -90,5 +96,94 @@ func TestGetBytesDoesNotRetryNotFound(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("calls = %d, want 1", calls)
+	}
+}
+
+type countingBody struct {
+	io.Reader
+	closed int
+}
+
+func (b *countingBody) Close() error { b.closed++; return nil }
+
+func TestResponseClose(t *testing.T) {
+	body := &countingBody{Reader: strings.NewReader("unread")}
+	resp := fromFHTTP(&fhttp.Response{Body: body}, nil)
+	if err := resp.Body.Close(); err != nil || body.closed != 1 {
+		t.Fatalf("close=%d err=%v", body.closed, err)
+	}
+	if fromFHTTP(&fhttp.Response{}, nil).Body != http.NoBody {
+		t.Fatal("missing empty body")
+	}
+}
+
+func TestConcurrentFirstDo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	defer srv.Close()
+	c := newTestClient(t, 0)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 12 {
+		wg.Go(func() {
+			<-start
+			req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+			resp, err := c.Do(t.Context(), req, "store")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			_ = resp.Body.Close()
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestRetryAfter(t *testing.T) {
+	if retryAfter("999999") != maxRetryAfter || retryAfter("invalid") != 0 {
+		t.Fatal("retry delay bounds")
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(429)
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, 1)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+	start := time.Now()
+	resp, err := c.Do(t.Context(), req, "store")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if time.Since(start) < time.Second || resp.StatusCode != 200 {
+		t.Fatal("ignored retry delay")
+	}
+}
+
+func TestCancelBackoff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer srv.Close()
+	c := newTestClient(t, 1)
+	c.cfg.ParseRetryBackoff = time.Minute
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+	_, err := c.Do(ctx, req, "store")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestGetBytesTooLarge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(make([]byte, maxImageBytes+1)) }))
+	defer srv.Close()
+	data, err := newTestClient(t, 0).GetBytes(t.Context(), srv.URL)
+	if data != nil || err == nil || !strings.Contains(err.Error(), "payload too large") {
+		t.Fatalf("len=%d err=%v", len(data), err)
 	}
 }

@@ -1,7 +1,7 @@
 services:
   gosift:
     # tag set explicitly at deploy, never latest
-    image: ghcr.io/rawizhere/gosift:${GOSIFT_IMAGE_TAG}
+    image: ghcr.io/rawizhere/gosift:${GOSIFT_IMAGE_TAG:?required}
     container_name: gosift
     env_file:
       - ../.env

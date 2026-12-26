@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	nethttp "net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,21 +71,11 @@ func pickFingerprint() fingerprint {
 type Client struct {
 	mu        sync.Mutex
 	tc        tls_client.HttpClient
-	ua        string
 	fp        fingerprint
 	rotatedAt time.Time
 	cfg       *config.Config
 	log       *slog.Logger
 	limit     map[string]*rate.Limiter
-}
-
-// roundTripper adapts the impersonation client for the Telegram API http.Client.
-type roundTripper struct {
-	c *Client
-}
-
-func (rt roundTripper) RoundTrip(req *nethttp.Request) (*nethttp.Response, error) {
-	return rt.c.send(req)
 }
 
 // New creates a client with a random browser fingerprint, optional proxy and per-store rate limiting.
@@ -94,7 +85,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tls client: %w", err)
 	}
-	c := &Client{tc: tc, ua: fp.userAgent, fp: fp, cfg: cfg, log: log, rotatedAt: time.Now(), limit: map[string]*rate.Limiter{}}
+	c := &Client{tc: tc, fp: fp, cfg: cfg, log: log, rotatedAt: time.Now(), limit: map[string]*rate.Limiter{}}
 	return c, nil
 }
 
@@ -111,12 +102,9 @@ func newTLS(cfg *config.Config, fp fingerprint) (tls_client.HttpClient, error) {
 	return tls_client.NewHttpClient(tls_client.NewNoopLogger(), opts...)
 }
 
-// StandardClient returns a plain http.Client for the Telegram API without per-store rate limiting.
-func (c *Client) StandardClient() *nethttp.Client {
-	return &nethttp.Client{Transport: roundTripper{c: c}, Timeout: c.cfg.ParseTimeout}
-}
-
 func (c *Client) limiter(store string) *rate.Limiter {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	l, ok := c.limit[store]
 	if !ok {
 		l = rate.NewLimiter(rate.Limit(c.cfg.StoreRPS), 1)
@@ -143,7 +131,6 @@ func (c *Client) maybeRotate() {
 	c.tc.CloseIdleConnections()
 	c.tc = tc
 	c.fp = fp
-	c.ua = fp.userAgent
 	c.rotatedAt = time.Now()
 	c.log.Info("fingerprint rotated", "profile", fp.name)
 }
@@ -171,20 +158,34 @@ func (c *Client) backoff(attempt int) time.Duration {
 // Do sends the request with per-store rate limiting and retries on transport errors, 404, 429 and 5xx except 501.
 func (c *Client) Do(ctx context.Context, req *nethttp.Request, store string) (*nethttp.Response, error) {
 	c.maybeRotate()
-	if err := c.limiter(store).Wait(ctx); err != nil {
-		return nil, err
+	return c.doWithRetries(ctx, req, c.limiter(store))
+}
+
+const maxRetryAfter = time.Minute
+
+func retryAfter(value string) time.Duration {
+	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil {
+		return time.Duration(min(seconds, uint64(maxRetryAfter/time.Second))) * time.Second
 	}
-	return c.doWithRetries(ctx, req, true)
+	if deadline, err := nethttp.ParseTime(value); err == nil {
+		return min(maxRetryAfter, max(0, time.Until(deadline)))
+	}
+	return 0
 }
 
 // doWithRetries sends the request up to ParseRetries+1 times, recycling connections between attempts.
-func (c *Client) doWithRetries(ctx context.Context, req *nethttp.Request, retryNotFound bool) (*nethttp.Response, error) {
+func (c *Client) doWithRetries(ctx context.Context, req *nethttp.Request, limiter *rate.Limiter) (*nethttp.Response, error) {
 	retries := c.cfg.ParseRetries
 	var resp *nethttp.Response
 	var err error
 	for attempt := 0; ; attempt++ {
+		if limiter != nil {
+			if err := limiter.Wait(ctx); err != nil {
+				return nil, err
+			}
+		}
 		resp, err = c.send(req.WithContext(ctx))
-		if err == nil && !shouldRetry(resp.StatusCode, retryNotFound) {
+		if err == nil && !shouldRetry(resp.StatusCode, limiter != nil) {
 			return resp, nil
 		}
 		if attempt >= retries {
@@ -193,17 +194,22 @@ func (c *Client) doWithRetries(ctx context.Context, req *nethttp.Request, retryN
 			}
 			return resp, nil
 		}
+		wait := c.backoff(attempt)
 		if resp != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			if resp.StatusCode == nethttp.StatusTooManyRequests {
+				wait = max(wait, retryAfter(resp.Header.Get("Retry-After")))
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 			_ = resp.Body.Close()
 			c.log.Warn("request retry", "attempt", attempt+1, "status", resp.StatusCode)
 		} else {
 			c.log.Warn("request retry", "attempt", attempt+1, "error", err)
 		}
-		c.mu.Lock()
-		c.tc.CloseIdleConnections()
-		c.mu.Unlock()
-		wait := c.backoff(attempt)
+		if limiter != nil && resp != nil && resp.StatusCode == nethttp.StatusNotFound {
+			c.mu.Lock()
+			c.tc.CloseIdleConnections()
+			c.mu.Unlock()
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -215,7 +221,7 @@ func (c *Client) doWithRetries(ctx context.Context, req *nethttp.Request, retryN
 // send converts the request to fhttp for tls-client and converts the response back.
 func (c *Client) send(req *nethttp.Request) (*nethttp.Response, error) {
 	c.mu.Lock()
-	tc, ua := c.tc, c.ua
+	tc, ua := c.tc, c.fp.userAgent
 	c.mu.Unlock()
 	freq, err := toFHTTP(req, ua)
 	if err != nil {
@@ -277,8 +283,11 @@ func fromFHTTP(fresp *fhttp.Response, req *nethttp.Request) *nethttp.Response {
 		ProtoMinor:    fresp.ProtoMinor,
 		Header:        nethttp.Header{},
 		ContentLength: fresp.ContentLength,
-		Body:          io.NopCloser(fresp.Body),
+		Body:          fresp.Body,
 		Request:       req,
+	}
+	if resp.Body == nil {
+		resp.Body = nethttp.NoBody
 	}
 	for key, vals := range fresp.Header {
 		if key == fhttp.HeaderOrderKey || key == fhttp.PHeaderOrderKey {
@@ -297,7 +306,7 @@ func (c *Client) GetBytes(ctx context.Context, rawURL string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.doWithRetries(ctx, req, false)
+	resp, err := c.doWithRetries(ctx, req, nil)
 	if err != nil {
 		return nil, err
 	}

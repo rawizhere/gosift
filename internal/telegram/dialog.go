@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"html"
 	"strconv"
 	"strings"
 
@@ -30,189 +30,278 @@ type dialogData struct {
 }
 
 func (b *Bot) cmdAdd(ctx context.Context, msg *telego.Message) {
+	b.startAdd(ctx, msg.Chat.ID, msg.From.ID)
+}
+
+func (b *Bot) startAdd(ctx context.Context, chatID, userID int64) {
 	if len(b.stores) == 0 {
-		b.send(ctx, msg.Chat.ID, "Магазины недоступны.")
+		b.send(ctx, chatID, "Магазины недоступны.")
 		return
 	}
-	b.setDialog(ctx, msg.Chat.ID, "add.store", dialogData{})
-	b.askStore(ctx, msg.Chat.ID)
+	b.setDialog(ctx, chatID, userID, "add.store", dialogData{})
+	b.askStore(ctx, chatID)
 }
 
 func (b *Bot) cmdEdit(ctx context.Context, msg *telego.Message) {
-	rules, err := b.repo.ListRulesByUser(ctx, msg.From.ID)
+	b.startEdit(ctx, msg.Chat.ID, msg.From.ID)
+}
+
+func (b *Bot) startEdit(ctx context.Context, chatID, userID int64) {
+	rules, err := b.repo.ListRulesByUserInChat(ctx, userID, chatID)
 	if err != nil {
-		b.send(ctx, msg.Chat.ID, "Ошибка при чтении правил.")
+		b.log.Error("list rules", "user", userID, "chat", chatID, "error", err)
+		b.send(ctx, chatID, "Ошибка при чтении правил.")
 		return
 	}
 	if len(rules) == 0 {
-		b.send(ctx, msg.Chat.ID, "Правил нет. Добавь через /add.")
+		b.send(ctx, chatID, "Правил нет. Добавь через /add.")
 		return
 	}
-	b.setDialog(ctx, msg.Chat.ID, "edit.choose", dialogData{})
-	b.askRule(ctx, msg.Chat.ID, rules)
+	b.setDialog(ctx, chatID, userID, "edit.choose", dialogData{})
+	b.askRule(ctx, chatID, rules)
 }
 
 func (b *Bot) handleDialogStep(ctx context.Context, msg *telego.Message, text string) {
-	state, raw, err := b.repo.GetDialogState(ctx, msg.Chat.ID)
+	chatID, userID := msg.Chat.ID, msg.From.ID
+	state, raw, err := b.repo.GetDialogState(ctx, chatID, userID)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			b.log.Error("get dialog state", "chat", chatID, "user", userID, "error", err)
+		}
 		return
 	}
-	d := dialogData{}
-	_ = json.Unmarshal([]byte(raw), &d)
+	d := b.unmarshalDialog(chatID, raw)
 
 	switch state {
 	case "add.query":
 		d.Query = text
-		b.setDialog(ctx, msg.Chat.ID, "add.city", d)
-		b.askCity(ctx, msg.Chat.ID)
+		b.setDialog(ctx, chatID, userID, "add.city", d)
+		b.askCity(ctx, chatID)
 	case "add.city":
 		d.City = parseCity(text)
-		b.setDialog(ctx, msg.Chat.ID, "add.min_price", d)
-		b.askPrice(ctx, msg.Chat.ID, "Мин. цена (0 — без min):")
+		b.setDialog(ctx, chatID, userID, "add.min_price", d)
+		b.askPrice(ctx, chatID, "Мин. цена (0 — без min):")
 	case "add.min_price":
 		if !validPrice(text) {
-			b.send(ctx, msg.Chat.ID, "Введи число, например 10000.")
+			b.send(ctx, chatID, "Введи неотрицательное число, например 10000.")
 			return
 		}
 		d.MinPrice = normalizePrice(text)
-		b.setDialog(ctx, msg.Chat.ID, "add.max_price", d)
-		b.askPrice(ctx, msg.Chat.ID, "Макс. цена (0 — без max):")
+		b.setDialog(ctx, chatID, userID, "add.max_price", d)
+		b.askPrice(ctx, chatID, "Макс. цена (0 — без max):")
 	case "add.max_price":
 		if !validPrice(text) {
-			b.send(ctx, msg.Chat.ID, "Введи число, например 50000.")
+			b.send(ctx, chatID, "Введи неотрицательное число, например 50000.")
 			return
 		}
-		d.MaxPrice = normalizePrice(text)
-		b.setDialog(ctx, msg.Chat.ID, "add.confirm", d)
-		b.askConfirm(ctx, msg.Chat.ID, d)
+		maxPrice := normalizePrice(text)
+		if !validPriceBounds(parseDec(d.MinPrice), parseDec(maxPrice)) {
+			b.send(ctx, chatID, "Макс. цена не может быть меньше мин. цены.")
+			return
+		}
+		d.MaxPrice = maxPrice
+		b.setDialog(ctx, chatID, userID, "add.confirm", d)
+		b.askConfirm(ctx, chatID, d)
 	case "edit.value":
 		if !validFieldValue(d.Field, text) {
-			b.send(ctx, msg.Chat.ID, "Некорректное значение.")
+			b.send(ctx, chatID, "Некорректное значение.")
 			return
 		}
 		b.saveEdit(ctx, msg, d, text)
 	default:
-		b.send(ctx, msg.Chat.ID, "Не понял. Используй команды или /help.")
+		b.send(ctx, chatID, "Не понял. Используй команды или /help.")
 	}
 }
 
 func (b *Bot) handleCallback(ctx context.Context, cb *telego.CallbackQuery) {
-	_ = b.bot.AnswerCallbackQuery(ctx, &telego.AnswerCallbackQueryParams{CallbackQueryID: cb.ID})
-	if !b.allowedUser(cb.From.ID) {
+	if cb == nil || cb.Message == nil {
 		return
+	}
+	userID := cb.From.ID
+	if !b.allowedUser(userID) {
+		return
+	}
+	if err := b.bot.AnswerCallbackQuery(ctx, &telego.AnswerCallbackQueryParams{CallbackQueryID: cb.ID}); err != nil {
+		b.log.Warn("answer callback query", "error", err)
 	}
 	chatID := cb.Message.GetChat().ID
 	// No active dialog is normal for menu callbacks, each branch checks the state itself.
-	state, raw, err := b.repo.GetDialogState(ctx, chatID)
-	if err != nil && err != sql.ErrNoRows {
-		b.log.Error("get dialog state", "error", err)
+	state, raw, err := b.repo.GetDialogState(ctx, chatID, userID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		b.log.Error("get dialog state", "chat", chatID, "user", userID, "error", err)
 		return
 	}
-	d := dialogData{}
-	_ = json.Unmarshal([]byte(raw), &d)
+	d := b.unmarshalDialog(chatID, raw)
 
 	parts := strings.Split(cb.Data, ":")
 	switch parts[0] {
 	case "menu":
+		if len(parts) < 2 {
+			return
+		}
 		b.handleMenu(ctx, cb, chatID, parts[1])
 	case "store":
-		if state == "add.store" {
-			d.Store = parts[1]
-			b.setDialog(ctx, chatID, "add.category", d)
-			b.askCategory(ctx, chatID, d)
+		if len(parts) < 2 || state != "add.store" {
+			return
 		}
+		d.Store = parts[1]
+		d.Category = ""
+		d.CategoryID = 0
+		d.IsParent = false
+		b.setDialog(ctx, chatID, userID, "add.category", d)
+		b.askCategory(ctx, chatID, userID, "add.category", d, nil)
 	case "category":
 		b.handleCategoryPick(ctx, cb, chatID, parts, state, d)
+	case "query":
+		if len(parts) < 2 || state != "add.query" || parts[1] != "all" {
+			return
+		}
+		d.Query = ""
+		b.setDialog(ctx, chatID, userID, "add.city", d)
+		b.askCity(ctx, chatID)
 	case "city":
+		if len(parts) < 2 || state != "add.city" {
+			return
+		}
 		if parts[1] == "moskva" {
 			d.City = "Москва"
 		} else {
 			d.City = ""
 		}
-		b.setDialog(ctx, chatID, "add.min_price", d)
+		b.setDialog(ctx, chatID, userID, "add.min_price", d)
 		b.askPrice(ctx, chatID, "Мин. цена (0 — без min):")
 	case "confirm":
+		if len(parts) < 2 {
+			return
+		}
 		if parts[1] == "yes" {
-			b.createRule(ctx, cb, chatID, d)
+			if state == "add.confirm" {
+				b.createRule(ctx, cb, chatID, d)
+			}
 		} else {
-			b.clearDialog(ctx, chatID)
+			b.clearDialog(ctx, chatID, userID)
 			b.send(ctx, chatID, "Отменено.")
 		}
 	case "edit":
 		b.editField(ctx, cb, chatID, parts, state, d)
 	case "back":
 		b.goBack(ctx, cb, chatID, state, d)
-	case "cancel":
-		b.clearDialog(ctx, chatID)
-		b.send(ctx, chatID, "Отменено.")
 	}
 }
 
 func (b *Bot) editField(ctx context.Context, cb *telego.CallbackQuery, chatID int64, parts []string, state string, d dialogData) {
+	if len(parts) < 3 {
+		return
+	}
+	userID := cb.From.ID
 	switch parts[1] {
 	case "rule":
 		ruleID := parseID(parts[2])
 		if ruleID == 0 {
 			return
 		}
-		if _, err := b.repo.GetRule(ctx, ruleID, cb.From.ID); err != nil {
+		rule, err := b.repo.GetRule(ctx, ruleID, userID)
+		if err != nil {
 			b.send(ctx, chatID, "Правило не найдено.")
 			return
 		}
 		d.RuleID = ruleID
-		b.setDialog(ctx, chatID, "edit.field", d)
+		d.Store = rule.Store
+		b.setDialog(ctx, chatID, userID, "edit.field", d)
 		b.askField(ctx, chatID)
 	case "field":
-		if state == "edit.field" {
-			d.Field = parts[2]
-			b.setDialog(ctx, chatID, "edit.value", d)
-			b.send(ctx, chatID, fieldPrompt(d.Field))
+		if state != "edit.field" {
+			return
 		}
+		d.Field = parts[2]
+		if d.Field == "category" {
+			d.Category = ""
+			d.CategoryID = 0
+			d.IsParent = false
+			b.setDialog(ctx, chatID, userID, "edit.category", d)
+			b.askCategory(ctx, chatID, userID, "edit.category", d, nil)
+			return
+		}
+		b.setDialog(ctx, chatID, userID, "edit.value", d)
+		b.send(ctx, chatID, fieldPrompt(d.Field))
 	}
 }
 
 func (b *Bot) goBack(ctx context.Context, cb *telego.CallbackQuery, chatID int64, state string, d dialogData) {
+	userID := cb.From.ID
 	switch state {
-	case "add.category":
-		b.setDialog(ctx, chatID, "add.store", d)
+	case "add.category", "edit.category":
+		if d.CategoryID != 0 && d.IsParent {
+			d.Category = ""
+			d.CategoryID = 0
+			d.IsParent = false
+			b.setDialog(ctx, chatID, userID, state, d)
+			b.askCategory(ctx, chatID, userID, state, d, nil)
+			return
+		}
+		if state == "edit.category" {
+			b.setDialog(ctx, chatID, userID, "edit.field", d)
+			b.askField(ctx, chatID)
+			return
+		}
+		b.setDialog(ctx, chatID, userID, "add.store", d)
 		b.askStore(ctx, chatID)
-	case "edit.category":
-		b.setDialog(ctx, chatID, "edit.field", d)
-		b.askField(ctx, chatID)
 	case "add.query":
-		b.setDialog(ctx, chatID, "add.category", d)
-		b.askCategory(ctx, chatID, d)
+		d.Category = ""
+		d.CategoryID = 0
+		d.IsParent = false
+		b.setDialog(ctx, chatID, userID, "add.category", d)
+		b.askCategory(ctx, chatID, userID, "add.category", d, nil)
 	case "add.city":
-		b.setDialog(ctx, chatID, "add.query", d)
-		b.send(ctx, chatID, "Магазин: "+d.Store+"\nЧто ищем?")
+		b.setDialog(ctx, chatID, userID, "add.query", d)
+		b.askQuery(ctx, chatID, d)
 	case "add.min_price":
-		b.setDialog(ctx, chatID, "add.city", d)
+		b.setDialog(ctx, chatID, userID, "add.city", d)
 		b.askCity(ctx, chatID)
 	case "add.max_price":
-		b.setDialog(ctx, chatID, "add.min_price", d)
+		b.setDialog(ctx, chatID, userID, "add.min_price", d)
 		b.askPrice(ctx, chatID, "Мин. цена (0 — без min):")
 	case "add.confirm":
-		b.setDialog(ctx, chatID, "add.max_price", d)
+		b.setDialog(ctx, chatID, userID, "add.max_price", d)
 		b.askPrice(ctx, chatID, "Макс. цена (0 — без max):")
 	case "edit.field":
-		rules, err := b.repo.ListRulesByUser(ctx, cb.From.ID)
+		rules, err := b.repo.ListRulesByUserInChat(ctx, userID, chatID)
 		if err == nil {
-			b.setDialog(ctx, chatID, "edit.choose", d)
+			b.setDialog(ctx, chatID, userID, "edit.choose", d)
 			b.askRule(ctx, chatID, rules)
 		}
 	}
 }
 
 func (b *Bot) createRule(ctx context.Context, cb *telego.CallbackQuery, chatID int64, d dialogData) {
+	userID := cb.From.ID
+	if d.Store == "" {
+		b.clearDialog(ctx, chatID, userID)
+		b.send(ctx, chatID, "Некорректные данные правила. Начни заново через /add.")
+		return
+	}
+	minPrice, ok := parseOptionalPrice(d.MinPrice)
+	if !ok {
+		b.clearDialog(ctx, chatID, userID)
+		b.send(ctx, chatID, "Некорректная мин. цена. Начни заново через /add.")
+		return
+	}
+	maxPrice, ok := parseOptionalPrice(d.MaxPrice)
+	if !ok || !validPriceBounds(minPrice, maxPrice) {
+		b.clearDialog(ctx, chatID, userID)
+		b.send(ctx, chatID, "Некорректный диапазон цен. Начни заново через /add.")
+		return
+	}
+	cat := models.CategoryRef{ID: d.CategoryID, Title: d.Category, IsParent: d.IsParent}.Encode()
 	rule := models.Rule{
-		UserID:   cb.From.ID,
+		UserID:   userID,
 		ChatID:   chatID,
 		Store:    d.Store,
 		Query:    d.Query,
-		Category: categoryPath(d.Category, d.CategoryID, d.IsParent),
+		Category: cat,
 		City:     d.City,
-		MinPrice: parseDec(d.MinPrice),
-		MaxPrice: parseDec(d.MaxPrice),
+		MinPrice: minPrice,
+		MaxPrice: maxPrice,
 		Enabled:  true,
 	}
 	if err := b.repo.CreateRule(ctx, rule); err != nil {
@@ -220,15 +309,16 @@ func (b *Bot) createRule(ctx context.Context, cb *telego.CallbackQuery, chatID i
 		b.send(ctx, chatID, "Ошибка при сохранении.")
 		return
 	}
-	b.clearDialog(ctx, chatID)
-	b.send(ctx, chatID, "Правило добавлено: "+html.EscapeString(d.Query))
+	b.clearDialog(ctx, chatID, userID)
+	b.send(ctx, chatID, "Правило добавлено: "+d.Query)
 }
 
 func (b *Bot) saveEdit(ctx context.Context, msg *telego.Message, d dialogData, value string) {
-	rule, err := b.repo.GetRule(ctx, d.RuleID, msg.From.ID)
+	chatID, userID := msg.Chat.ID, msg.From.ID
+	rule, err := b.repo.GetRule(ctx, d.RuleID, userID)
 	if err != nil {
-		b.send(ctx, msg.Chat.ID, "Правило не найдено.")
-		b.clearDialog(ctx, msg.Chat.ID)
+		b.send(ctx, chatID, "Правило не найдено.")
+		b.clearDialog(ctx, chatID, userID)
 		return
 	}
 	switch d.Field {
@@ -237,17 +327,31 @@ func (b *Bot) saveEdit(ctx context.Context, msg *telego.Message, d dialogData, v
 	case "city":
 		rule.City = parseCity(value)
 	case "min_price":
-		rule.MinPrice = parseDec(normalizePrice(value))
+		minPrice := parseDec(normalizePrice(value))
+		if !validPriceBounds(minPrice, rule.MaxPrice) {
+			b.send(ctx, chatID, "Мин. цена не может быть больше макс. цены.")
+			return
+		}
+		rule.MinPrice = minPrice
 	case "max_price":
-		rule.MaxPrice = parseDec(normalizePrice(value))
+		maxPrice := parseDec(normalizePrice(value))
+		if !validPriceBounds(rule.MinPrice, maxPrice) {
+			b.send(ctx, chatID, "Макс. цена не может быть меньше мин. цены.")
+			return
+		}
+		rule.MaxPrice = maxPrice
+	default:
+		b.clearDialog(ctx, chatID, userID)
+		b.send(ctx, chatID, "Неизвестное поле.")
+		return
 	}
 	if err := b.repo.UpdateRule(ctx, rule); err != nil {
 		b.log.Error("update rule", "error", err)
-		b.send(ctx, msg.Chat.ID, "Ошибка при сохранении.")
+		b.send(ctx, chatID, "Ошибка при сохранении.")
 		return
 	}
-	b.clearDialog(ctx, msg.Chat.ID)
-	b.send(ctx, msg.Chat.ID, "Правило обновлено.")
+	b.clearDialog(ctx, chatID, userID)
+	b.send(ctx, chatID, "Правило обновлено.")
 }
 
 func (b *Bot) askStore(ctx context.Context, chatID int64) {
@@ -255,56 +359,52 @@ func (b *Bot) askStore(ctx context.Context, chatID int64) {
 	for _, s := range b.stores {
 		rows = append(rows, te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: s, CallbackData: "store:" + s}))
 	}
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID:      telego.ChatID{ID: chatID},
-		Text:        "Какой магазин?",
-		ReplyMarkup: te.InlineKeyboard(rows...),
-	})
+	b.sendMarkup(ctx, chatID, "Какой магазин?", te.InlineKeyboard(rows...))
 }
 
 func backRow() []telego.InlineKeyboardButton {
 	return te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Назад", CallbackData: "back"})
 }
 
-func (b *Bot) askCity(ctx context.Context, chatID int64) {
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID: telego.ChatID{ID: chatID},
-		Text:   "Город? (по умолчанию Москва, введи 0 для всех городов)",
-		ReplyMarkup: te.InlineKeyboard(
-			te.InlineKeyboardRow(
-				telego.InlineKeyboardButton{Text: "Москва", CallbackData: "city:moskva"},
-				telego.InlineKeyboardButton{Text: "Все города", CallbackData: "city:all"},
-			),
+func (b *Bot) askQuery(ctx context.Context, chatID int64, d dialogData) {
+	if d.Category != "" {
+		text := fmt.Sprintf("Магазин: %s\nКатегория: %s\nЧто ищем?", d.Store, d.Category)
+		b.sendMarkup(ctx, chatID, text, te.InlineKeyboard(
+			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Все товары (пропустить)", CallbackData: "query:all"}),
 			backRow(),
+		))
+		return
+	}
+	b.sendMarkup(ctx, chatID, "Магазин: "+d.Store+"\nЧто ищем?", te.InlineKeyboard(backRow()))
+}
+
+func (b *Bot) askCity(ctx context.Context, chatID int64) {
+	b.sendMarkup(ctx, chatID, "Город? (по умолчанию Москва, введи 0 для всех городов)", te.InlineKeyboard(
+		te.InlineKeyboardRow(
+			telego.InlineKeyboardButton{Text: "Москва", CallbackData: "city:moskva"},
+			telego.InlineKeyboardButton{Text: "Все города", CallbackData: "city:all"},
 		),
-	})
+		backRow(),
+	))
 }
 
 func (b *Bot) askPrice(ctx context.Context, chatID int64, prompt string) {
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID:      telego.ChatID{ID: chatID},
-		Text:        prompt,
-		ReplyMarkup: te.InlineKeyboard(backRow()),
-	})
+	b.sendMarkup(ctx, chatID, prompt, te.InlineKeyboard(backRow()))
 }
 
 func (b *Bot) askConfirm(ctx context.Context, chatID int64, d dialogData) {
 	line := fmt.Sprintf("Правило:\nМагазин: %s\nТовар: %s\nГород: %s\nЦена: %s — %s",
-		html.EscapeString(d.Store), html.EscapeString(d.Query), d.City, orDash(d.MinPrice), orDash(d.MaxPrice))
+		d.Store, d.Query, d.City, orDash(d.MinPrice), orDash(d.MaxPrice))
 	if d.Category != "" {
-		line += fmt.Sprintf("\nКатегория: %s", html.EscapeString(d.Category))
+		line += fmt.Sprintf("\nКатегория: %s", d.Category)
 	}
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID: telego.ChatID{ID: chatID},
-		Text:   line,
-		ReplyMarkup: te.InlineKeyboard(
-			te.InlineKeyboardRow(
-				telego.InlineKeyboardButton{Text: "Да", CallbackData: "confirm:yes"},
-				telego.InlineKeyboardButton{Text: "Отмена", CallbackData: "confirm:no"},
-			),
-			backRow(),
+	b.sendMarkup(ctx, chatID, line, te.InlineKeyboard(
+		te.InlineKeyboardRow(
+			telego.InlineKeyboardButton{Text: "Да", CallbackData: "confirm:yes"},
+			telego.InlineKeyboardButton{Text: "Отмена", CallbackData: "confirm:no"},
 		),
-	})
+		backRow(),
+	))
 }
 
 func (b *Bot) askRule(ctx context.Context, chatID int64, rules []models.Rule) {
@@ -313,35 +413,56 @@ func (b *Bot) askRule(ctx context.Context, chatID int64, rules []models.Rule) {
 		label := fmt.Sprintf("%d. %s", r.ID, r.Query)
 		rows = append(rows, te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: label, CallbackData: fmt.Sprintf("edit:rule:%d", r.ID)}))
 	}
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID:      telego.ChatID{ID: chatID},
-		Text:        "Какое правило изменить?",
-		ReplyMarkup: te.InlineKeyboard(rows...),
-	})
+	b.sendMarkup(ctx, chatID, "Какое правило изменить?", te.InlineKeyboard(rows...))
 }
 
 func (b *Bot) askField(ctx context.Context, chatID int64) {
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID: telego.ChatID{ID: chatID},
-		Text:   "Что изменить?",
-		ReplyMarkup: te.InlineKeyboard(
-			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Товар", CallbackData: "edit:field:query"}),
-			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Категория", CallbackData: "edit:field:category"}),
-			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Город", CallbackData: "edit:field:city"}),
-			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Мин. цена", CallbackData: "edit:field:min_price"}),
-			te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Макс. цена", CallbackData: "edit:field:max_price"}),
-			backRow(),
-		),
-	})
+	b.sendMarkup(ctx, chatID, "Что изменить?", te.InlineKeyboard(
+		te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Товар", CallbackData: "edit:field:query"}),
+		te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Категория", CallbackData: "edit:field:category"}),
+		te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Город", CallbackData: "edit:field:city"}),
+		te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Мин. цена", CallbackData: "edit:field:min_price"}),
+		te.InlineKeyboardRow(telego.InlineKeyboardButton{Text: "Макс. цена", CallbackData: "edit:field:max_price"}),
+		backRow(),
+	))
 }
 
-func (b *Bot) setDialog(ctx context.Context, chatID int64, state string, d dialogData) {
-	raw, _ := json.Marshal(d)
-	_ = b.repo.UpsertDialogState(ctx, chatID, state, string(raw))
+func (b *Bot) sendMarkup(ctx context.Context, chatID int64, text string, markup telego.ReplyMarkup) {
+	if _, err := b.bot.SendMessage(ctx, &telego.SendMessageParams{
+		ChatID:      telego.ChatID{ID: chatID},
+		Text:        text,
+		ReplyMarkup: markup,
+	}); err != nil {
+		b.log.Warn("send markup message", "chat", chatID, "error", err)
+	}
 }
 
-func (b *Bot) clearDialog(ctx context.Context, chatID int64) {
-	_ = b.repo.DeleteDialogState(ctx, chatID)
+func (b *Bot) unmarshalDialog(chatID int64, raw string) dialogData {
+	d := dialogData{}
+	if raw == "" {
+		return d
+	}
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		b.log.Warn("unmarshal dialog data", "chat", chatID, "error", err)
+	}
+	return d
+}
+
+func (b *Bot) setDialog(ctx context.Context, chatID, userID int64, state string, d dialogData) {
+	raw, err := json.Marshal(d)
+	if err != nil {
+		b.log.Error("marshal dialog data", "chat", chatID, "user", userID, "error", err)
+		return
+	}
+	if err := b.repo.UpsertDialogState(ctx, chatID, userID, state, string(raw)); err != nil {
+		b.log.Error("upsert dialog state", "chat", chatID, "user", userID, "state", state, "error", err)
+	}
+}
+
+func (b *Bot) clearDialog(ctx context.Context, chatID, userID int64) {
+	if err := b.repo.DeleteDialogState(ctx, chatID, userID); err != nil {
+		b.log.Warn("delete dialog state", "chat", chatID, "user", userID, "error", err)
+	}
 }
 
 func parseCity(text string) string {
@@ -351,17 +472,52 @@ func parseCity(text string) string {
 	return strings.TrimSpace(text)
 }
 
+func parsePriceInput(text string) (decimal.Decimal, bool) {
+	s := strings.TrimSpace(text)
+	s = strings.ReplaceAll(s, " ", "")
+	s = strings.ReplaceAll(s, ",", ".")
+	if s == "" {
+		return decimal.Zero, false
+	}
+	d, err := decimal.NewFromString(s)
+	if err != nil || d.IsNegative() {
+		return decimal.Zero, false
+	}
+	return d, true
+}
+
 func validPrice(text string) bool {
-	_, err := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSpace(text), ",", "."), 64)
-	return err == nil
+	_, ok := parsePriceInput(text)
+	return ok
 }
 
 func normalizePrice(text string) string {
-	s := strings.TrimSpace(text)
-	if s == "" || s == "0" {
+	d, ok := parsePriceInput(text)
+	if !ok || d.IsZero() {
 		return ""
 	}
-	return strings.ReplaceAll(strings.ReplaceAll(s, " ", ""), ",", ".")
+	return d.String()
+}
+
+func parseOptionalPrice(s string) (*decimal.Decimal, bool) {
+	if strings.TrimSpace(s) == "" {
+		return nil, true
+	}
+	d, ok := parsePriceInput(s)
+	if !ok {
+		return nil, false
+	}
+	if d.IsZero() {
+		return nil, true
+	}
+	return &d, true
+}
+
+func validPriceBounds(minPrice, maxPrice *decimal.Decimal) bool {
+	if minPrice == nil || maxPrice == nil {
+		return true
+	}
+	return !minPrice.GreaterThan(*maxPrice)
 }
 
 func validFieldValue(field, value string) bool {
@@ -377,8 +533,6 @@ func fieldPrompt(field string) string {
 	switch field {
 	case "query":
 		return "Новый товар:"
-	case "category":
-		return "Категория (пусто — все):"
 	case "city":
 		return "Новый город (0 — все города):"
 	case "min_price":
@@ -412,16 +566,24 @@ func parseDec(s string) *decimal.Decimal {
 	return &d
 }
 
-// askCategory renders the category picker.
-func (b *Bot) askCategory(ctx context.Context, chatID int64, d dialogData) {
-	cats, err := b.parser.Categories(ctx, d.Store)
-	if err != nil || len(cats) == 0 {
-		b.send(ctx, chatID, "Магазин: "+d.Store+"\nЧто ищем? (категории недоступны)")
-		b.setDialog(ctx, chatID, "add.query", d)
-		return
+// askCategory renders the category picker using preloaded categories when provided.
+func (b *Bot) askCategory(ctx context.Context, chatID, userID int64, state string, d dialogData, cats []models.Category) {
+	if cats == nil {
+		var err error
+		cats, err = b.parser.Categories(ctx, d.Store)
+		if err != nil || len(cats) == 0 {
+			if state == "edit.category" {
+				b.send(ctx, chatID, "Категории недоступны.")
+				b.setDialog(ctx, chatID, userID, "edit.field", d)
+				b.askField(ctx, chatID)
+				return
+			}
+			b.send(ctx, chatID, "Магазин: "+d.Store+"\nЧто ищем? (категории недоступны)")
+			b.setDialog(ctx, chatID, userID, "add.query", d)
+			return
+		}
 	}
 	if d.CategoryID != 0 {
-		// show only the children of the picked parent
 		var parent *models.Category
 		for i := range cats {
 			if cats[i].ID == d.CategoryID && d.IsParent {
@@ -444,11 +606,7 @@ func (b *Bot) askCategory(ctx context.Context, chatID int64, d dialogData) {
 				CallbackData: fmt.Sprintf("category:parent:%d", parent.ID),
 			}))
 			rows = append(rows, backRow())
-			_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-				ChatID:      telego.ChatID{ID: chatID},
-				Text:        "Подкатегория?",
-				ReplyMarkup: te.InlineKeyboard(rows...),
-			})
+			b.sendMarkup(ctx, chatID, "Подкатегория?", te.InlineKeyboard(rows...))
 			return
 		}
 	}
@@ -470,18 +628,15 @@ func (b *Bot) askCategory(ctx context.Context, chatID int64, d dialogData) {
 		CallbackData: "category:all",
 	}))
 	rows = append(rows, backRow())
-	_, _ = b.bot.SendMessage(ctx, &telego.SendMessageParams{
-		ChatID:      telego.ChatID{ID: chatID},
-		Text:        "Категория? (можно пропустить)",
-		ReplyMarkup: te.InlineKeyboard(rows...),
-	})
+	b.sendMarkup(ctx, chatID, "Категория? (можно пропустить)", te.InlineKeyboard(rows...))
 }
 
 // handleCategoryPick advances the category picker.
 func (b *Bot) handleCategoryPick(ctx context.Context, cb *telego.CallbackQuery, chatID int64, parts []string, state string, d dialogData) {
-	if state != "add.category" && state != "edit.category" {
+	if (state != "add.category" && state != "edit.category") || len(parts) < 2 {
 		return
 	}
+	userID := cb.From.ID
 	if parts[1] == "all" {
 		d.Category = ""
 		d.CategoryID = 0
@@ -490,13 +645,15 @@ func (b *Bot) handleCategoryPick(ctx context.Context, cb *telego.CallbackQuery, 
 			b.applyCategoryEdit(ctx, cb, chatID, d)
 			return
 		}
-		b.setDialog(ctx, chatID, "add.query", d)
-		b.send(ctx, chatID, "Магазин: "+d.Store+"\nЧто ищем?")
+		b.setDialog(ctx, chatID, userID, "add.query", d)
+		b.askQuery(ctx, chatID, d)
 		return
 	}
-	var selID int64
+	if len(parts) < 3 {
+		return
+	}
 	isParent := parts[1] == "parent"
-	selID = parseID(parts[2])
+	selID := parseID(parts[2])
 	if selID == 0 {
 		return
 	}
@@ -523,83 +680,47 @@ func (b *Bot) handleCategoryPick(ctx context.Context, cb *telego.CallbackQuery, 
 		return
 	}
 	if isParent {
-		// whole group selected
-		b.setDialog(ctx, chatID, "add.query", d)
-		b.send(ctx, chatID, "Магазин: "+d.Store+"\nКатегория: "+picked.Title+"\nЧто ищем? (пусто — все товары группы)")
+		b.setDialog(ctx, chatID, userID, "add.query", d)
+		b.askQuery(ctx, chatID, d)
 		return
 	}
 	if picked.HasChildren {
 		d.IsParent = true
-		b.setDialog(ctx, chatID, "add.category", d)
-		b.askCategory(ctx, chatID, d)
+		b.setDialog(ctx, chatID, userID, state, d)
+		b.askCategory(ctx, chatID, userID, state, d, cats)
 		return
 	}
-	b.setDialog(ctx, chatID, "add.query", d)
-	b.send(ctx, chatID, "Магазин: "+d.Store+"\nКатегория: "+picked.Title+"\nЧто ищем? (пусто — все товары категории)")
+	b.setDialog(ctx, chatID, userID, "add.query", d)
+	b.askQuery(ctx, chatID, d)
 }
 
 // applyCategoryEdit stores the picked category.
 func (b *Bot) applyCategoryEdit(ctx context.Context, cb *telego.CallbackQuery, chatID int64, d dialogData) {
-	rule, err := b.repo.GetRule(ctx, d.RuleID, cb.From.ID)
+	userID := cb.From.ID
+	rule, err := b.repo.GetRule(ctx, d.RuleID, userID)
 	if err != nil {
 		b.send(ctx, chatID, "Правило не найдено.")
-		b.clearDialog(ctx, chatID)
+		b.clearDialog(ctx, chatID, userID)
 		return
 	}
-	rule.Category = categoryPath(d.Category, d.CategoryID, d.IsParent)
+	rule.Category = models.CategoryRef{ID: d.CategoryID, Title: d.Category, IsParent: d.IsParent}.Encode()
 	if err := b.repo.UpdateRule(ctx, rule); err != nil {
 		b.log.Error("update rule", "error", err)
 		b.send(ctx, chatID, "Ошибка при сохранении.")
 		return
 	}
-	b.clearDialog(ctx, chatID)
+	b.clearDialog(ctx, chatID, userID)
 	b.send(ctx, chatID, "Правило обновлено.")
-}
-
-// categoryPath serializes the dialog selection to the rule column.
-func categoryPath(title string, id int64, isParent bool) string {
-	if id == 0 {
-		return ""
-	}
-	kind := "child"
-	if isParent {
-		kind = "parent"
-	}
-	if title == "" {
-		return fmt.Sprintf("%s:%d", kind, id)
-	}
-	return fmt.Sprintf("%s:%d:%s", kind, id, title)
-}
-
-// categoryTitle extracts the category name from a rule path.
-func categoryTitle(path string) string {
-	if path == "" {
-		return ""
-	}
-	parts := strings.SplitN(path, ":", 3)
-	if len(parts) < 2 {
-		return ""
-	}
-	if len(parts) == 3 {
-		return parts[2]
-	}
-	return "категория " + parts[1]
 }
 
 // handleMenu routes the main menu buttons.
 func (b *Bot) handleMenu(ctx context.Context, cb *telego.CallbackQuery, chatID int64, action string) {
 	switch action {
 	case "add":
-		b.setDialog(ctx, chatID, "add.store", dialogData{})
-		b.askStore(ctx, chatID)
+		b.startAdd(ctx, chatID, cb.From.ID)
 	case "list":
-		b.cmdList(ctx, messageFromCallback(cb, chatID))
+		b.listRules(ctx, chatID, cb.From.ID)
 	case "edit":
-		b.cmdEdit(ctx, messageFromCallback(cb, chatID))
+		b.startEdit(ctx, chatID, cb.From.ID)
 	}
-}
-
-// messageFromCallback builds a synthetic message for handlers.
-func messageFromCallback(cb *telego.CallbackQuery, chatID int64) *telego.Message {
-	return &telego.Message{From: &cb.From, Chat: telego.Chat{ID: chatID}}
 }
