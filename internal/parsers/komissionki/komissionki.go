@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -42,14 +44,14 @@ type apiItem struct {
 	BarcodeShopUniq string `json:"barcodeShopUniq"`
 	Name            string `json:"name"`
 	// Title is what the site shows; Name is the original and can be stale.
-	Title          string       `json:"title"`
-	UpdatedAt      time.Time    `json:"updatedAt"`
-	Description    string       `json:"description"`
-	Price          json.Number  `json:"price"`
-	OldPrice       *json.Number `json:"oldPrice"`
-	City           []apiCity    `json:"city"`
-	Category       apiCategory  `json:"category"`
-	ParentCategory apiCategory  `json:"parentCategory"`
+	Title          string          `json:"title"`
+	UpdatedAt      time.Time       `json:"updatedAt"`
+	Description    string          `json:"description"`
+	Price          json.RawMessage `json:"price"`
+	OldPrice       *json.Number    `json:"oldPrice"`
+	City           []apiCity       `json:"city"`
+	Category       apiCategory     `json:"category"`
+	ParentCategory apiCategory     `json:"parentCategory"`
 	// PhotosResized maps photo IDs to gallery positions.
 	PhotosResized map[string]int `json:"photosResized"`
 }
@@ -65,14 +67,17 @@ type apiCategory struct {
 }
 
 type Parser struct {
-	client  *httpclient.Client
-	baseURL string
-	apiURL  string
-	cdnURL  string
+	categoryMu      sync.Mutex
+	categories      []models.Category
+	categoriesUntil time.Time
+	client          *httpclient.Client
+	baseURL         string
+	apiURL          string
+	cdnURL          string
 }
 
 func New(client *httpclient.Client, baseURL, apiURL, cdnURL string) *Parser {
-	return &Parser{client: client, baseURL: baseURL, apiURL: apiURL, cdnURL: cdnURL}
+	return &Parser{client: client, baseURL: strings.TrimRight(baseURL, "/"), apiURL: strings.TrimRight(apiURL, "/"), cdnURL: cdnURL}
 }
 
 func (p *Parser) Name() string {
@@ -87,11 +92,13 @@ func (p *Parser) Search(ctx context.Context, rule models.Rule, opts parser.Searc
 	sa := ""
 	for page := 1; page <= maxPages; page++ {
 		items, nextSA, err := p.fetch(ctx, rule, page, sa)
-		if page > 1 && (errors.Is(err, errUnauthorized) || err == nil && len(items) == 0) {
-			// The session token expired: mint a new one on page one and retry once.
-			if _, sa, err = p.fetch(ctx, rule, 1, ""); err == nil {
-				items, nextSA, err = p.fetch(ctx, rule, page, sa)
+		if page > 1 && errors.Is(err, errUnauthorized) {
+			_, fresh, refreshErr := p.fetch(ctx, rule, 1, "")
+			if refreshErr != nil {
+				return nil, fmt.Errorf("%w: refresh session: %w", err, refreshErr)
 			}
+			sa = fresh
+			items, nextSA, err = p.fetch(ctx, rule, page, sa)
 		}
 		if err != nil {
 			return nil, err
@@ -100,10 +107,12 @@ func (p *Parser) Search(ctx context.Context, rule models.Rule, opts parser.Searc
 			sa = nextSA
 		}
 		for _, item := range items {
-			if item.UpdatedAt.Before(opts.Since) {
+			if !item.UpdatedAt.IsZero() && item.UpdatedAt.Before(opts.Since) {
 				return offers, nil
 			}
-			offers = append(offers, toOffer(p.baseURL, p.cdnURL, item))
+			if offer, ok := toOffer(p.baseURL, p.cdnURL, item); ok {
+				offers = append(offers, offer)
+			}
 		}
 		if len(items) < pageSize {
 			break
@@ -119,9 +128,9 @@ func (p *Parser) fetch(ctx context.Context, rule models.Rule, page int, sa strin
 	params.Set("page", strconv.Itoa(page))
 	params.Set("sort", "desc")
 	params.Set("fieldSort", "updatedAt")
-	if category, isParent := ruleCategoryParams(rule.Category); category != "" {
-		params.Set("category", category)
-		if isParent {
+	if category, ok := models.ParseCategoryRef(rule.Category); ok {
+		params.Set("category", strconv.FormatInt(category.ID, 10))
+		if category.IsParent {
 			params.Set("isParentCategory", "1")
 		}
 	}
@@ -150,20 +159,20 @@ func (p *Parser) fetch(ctx context.Context, rule models.Rule, page int, sa strin
 		return nil, "", fmt.Errorf("api status %d", resp.StatusCode)
 	}
 	var out apiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 10<<20)).Decode(&out); err != nil {
 		return nil, "", fmt.Errorf("decode: %w", err)
 	}
 	return out.Data.Items, out.Data.SA, nil
 }
 
-func toOffer(baseURL, cdnURL string, item apiItem) models.Offer {
+func toOffer(baseURL, cdnURL string, item apiItem) (models.Offer, bool) {
 	city := ""
 	if len(item.City) > 0 {
 		city = item.City[0].Name
 	}
-	price := decimal.Zero
-	if p, err := decimal.NewFromString(item.Price.String()); err == nil {
-		price = p
+	var price decimal.Decimal
+	if len(item.Price) == 0 || string(item.Price) == "null" || json.Unmarshal(item.Price, &price) != nil {
+		return models.Offer{}, false
 	}
 	var oldPrice *decimal.Decimal
 	if item.OldPrice != nil {
@@ -171,7 +180,10 @@ func toOffer(baseURL, cdnURL string, item apiItem) models.Offer {
 			oldPrice = &d
 		}
 	}
-	u := fmt.Sprintf("%s/catalog/%s/%s/%s/", baseURL, item.ParentCategory.Code, item.Category.Code, item.Code)
+	u, err := url.JoinPath(strings.TrimRight(baseURL, "/"), "catalog", item.ParentCategory.Code, item.Category.Code, item.Code+"/")
+	if err != nil {
+		return models.Offer{}, false
+	}
 	title := item.Title
 	if title == "" {
 		title = item.Name
@@ -180,8 +192,12 @@ func toOffer(baseURL, cdnURL string, item apiItem) models.Offer {
 	if catTitle == "" {
 		catTitle = item.Category.Name
 	}
+	key := item.BarcodeShopUniq
+	if key == "" && item.ID > 0 {
+		key = strconv.FormatInt(item.ID, 10)
+	}
 	return models.Offer{
-		Key:         item.BarcodeShopUniq,
+		Key:         key,
 		Store:       "komissionki",
 		Category:    catTitle,
 		Title:       strings.TrimSpace(title),
@@ -191,7 +207,7 @@ func toOffer(baseURL, cdnURL string, item apiItem) models.Offer {
 		OldPrice:    oldPrice,
 		City:        strings.TrimSpace(city),
 		Images:      imageURLs(cdnURL, item.PhotosResized),
-	}
+	}, true
 }
 
 const maxAlbumPhotos = 10
@@ -220,26 +236,4 @@ func imageURLs(cdnURL string, photos map[string]int) []string {
 		out = append(out, fmt.Sprintf("%s/%s/%s_XL.webp", cdn, id, id))
 	}
 	return out
-}
-
-// ruleCategoryParams maps a rule category path to API filter params.
-func ruleCategoryParams(path string) (category string, isParent bool) {
-	if path == "" {
-		return "", false
-	}
-	parts := strings.SplitN(path, ":", 2)
-	if len(parts) != 2 {
-		return "", false
-	}
-	kind, id := parts[0], parts[1]
-	if id == "" {
-		return "", false
-	}
-	switch kind {
-	case "parent":
-		return id, true
-	case "child":
-		return id, false
-	}
-	return "", false
 }

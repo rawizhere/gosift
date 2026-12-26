@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
+	"time"
 
 	"github.com/rawizhere/gosift/internal/models"
 )
@@ -23,6 +26,14 @@ type apiCategoriesResponse struct {
 
 // Categories returns the store category tree.
 func (p *Parser) Categories(ctx context.Context) ([]models.Category, error) {
+	p.categoryMu.Lock()
+	defer p.categoryMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if time.Now().Before(p.categoriesUntil) {
+		return slices.Clone(p.categories), nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/api/category", nil)
 	if err != nil {
 		return nil, err
@@ -36,7 +47,7 @@ func (p *Parser) Categories(ctx context.Context) ([]models.Category, error) {
 		return nil, fmt.Errorf("categories api status %d", resp.StatusCode)
 	}
 	var out apiCategoriesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 10<<20)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode categories: %w", err)
 	}
 	hasChildren := make(map[string]bool, len(out.Data))
@@ -54,6 +65,10 @@ func (p *Parser) Categories(ctx context.Context) ([]models.Category, error) {
 			ParentExtCode: c.ParentExtCode,
 			HasChildren:   hasChildren[c.ExtCode],
 		})
+	}
+	if len(cat) > 0 {
+		p.categories = slices.Clone(cat)
+		p.categoriesUntil = time.Now().Add(time.Hour)
 	}
 	return cat, nil
 }

@@ -29,6 +29,10 @@ jobs:
           go-version-file: go.mod
       - name: gofmt
         run: test -z "$(gofmt -l .)"
+      - name: sqlc drift check
+        run: |
+          go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.32.0 generate
+          git diff --exit-code internal/repo
       - name: deadcode
         # pinned past golang/go#80973: rta panic on generic methods broke deadcode@latest
         run: go run golang.org/x/tools/cmd/deadcode@v0.49.1-0.20260904221008-9e185295b3d9 ./...
@@ -87,6 +91,7 @@ jobs:
             type=sha,prefix=sha-
             type=semver,pattern=v{{version}}
       - name: build image locally
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -94,6 +99,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: gosift-ci:scan
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             CACHEBUST=${{ github.sha }}
           cache-from: type=gha
@@ -106,21 +112,15 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
           severity: CRITICAL,HIGH
-      - name: build and push image
+      - name: push scanned image
         id: push
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: ./deployments/Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            CACHEBUST=${{ github.sha }}
-          cache-from: type=gha
-          provenance: true
+        run: |
+          for tag in $(echo "${{ steps.meta.outputs.tags }}" | tr ',' '\n'); do
+            docker tag gosift-ci:scan "$tag"
+            docker push "$tag"
+          done
+          echo "digest=$(docker inspect --format='{{index .RepoDigests 0}}' $(echo "${{ steps.meta.outputs.tags }}" | cut -d',' -f1) | cut -d'@' -f2)" >> "$GITHUB_OUTPUT"
       - name: attest image provenance
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4

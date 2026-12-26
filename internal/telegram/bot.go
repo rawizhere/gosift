@@ -4,9 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mymmrac/telego"
 
@@ -15,6 +16,8 @@ import (
 	"github.com/rawizhere/gosift/internal/parser"
 	"github.com/rawizhere/gosift/internal/repo"
 )
+
+const telegramHTTPTimeout = 60 * time.Second
 
 type Bot struct {
 	bot      *telego.Bot
@@ -29,9 +32,13 @@ type Bot struct {
 }
 
 func New(cfg *config.Config, store *repo.Store, parsers parser.Registry, log *slog.Logger, hc *httpclient.Client) (*Bot, error) {
+	httpClient, err := telegramHTTPClient(cfg.HTTPProxy)
+	if err != nil {
+		return nil, fmt.Errorf("telegram http client: %w", err)
+	}
 	bot, err := telego.NewBot(cfg.TelegramBotToken,
-		telego.WithHTTPClient(hc.StandardClient()),
-		telego.WithLogger(slogAdapter{log}),
+		telego.WithHTTPClient(httpClient),
+		telego.WithLogger(slogAdapter{log: log, token: cfg.TelegramBotToken}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create bot: %w", err)
@@ -44,8 +51,23 @@ func New(cfg *config.Config, store *repo.Store, parsers parser.Registry, log *sl
 		log:      log,
 		hc:       hc,
 		cdnHosts: cdnHosts(cfg),
-		allowed:  parseAllowed(cfg.TelegramAllowedUsers),
+		allowed:  cfg.AllowedUserIDs,
 		stores:   parsers.Names(),
+	}, nil
+}
+
+func telegramHTTPClient(proxyRaw string) (*http.Client, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if proxyRaw != "" {
+		proxyURL, err := url.Parse(proxyRaw)
+		if err != nil {
+			return nil, fmt.Errorf("parse proxy url: %w", err)
+		}
+		tr.Proxy = http.ProxyURL(proxyURL)
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   telegramHTTPTimeout,
 	}, nil
 }
 
@@ -57,15 +79,18 @@ func (b *Bot) Run(ctx context.Context) error {
 	for update := range updates {
 		b.handle(ctx, update)
 	}
+	if ctx.Err() == nil {
+		return fmt.Errorf("telegram long polling stopped unexpectedly")
+	}
 	return nil
 }
 
 func (b *Bot) handle(ctx context.Context, update telego.Update) {
-	if update.Message != nil && update.Message.Text != "" {
+	if update.Message != nil && update.Message.From != nil && update.Message.Text != "" {
 		b.handleMessage(ctx, update.Message)
 		return
 	}
-	if update.CallbackQuery != nil {
+	if update.CallbackQuery != nil && update.CallbackQuery.Message != nil {
 		b.handleCallback(ctx, update.CallbackQuery)
 	}
 }
@@ -75,17 +100,6 @@ func (b *Bot) allowedUser(userID int64) bool {
 		return true
 	}
 	return b.allowed[userID]
-}
-
-func parseAllowed(raw string) map[int64]bool {
-	m := map[int64]bool{}
-	for _, part := range strings.Split(raw, ",") {
-		id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
-		if err == nil {
-			m[id] = true
-		}
-	}
-	return m
 }
 
 // cdnHosts returns the image CDN hosts, primary first.
