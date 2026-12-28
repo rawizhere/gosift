@@ -37,7 +37,7 @@ jobs:
         # pinned past golang/go#80973: rta panic on generic methods broke deadcode@latest
         run: go run golang.org/x/tools/cmd/deadcode@v0.49.1-0.20260904221008-9e185295b3d9 ./...
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.15.0
           args: --timeout=5m
