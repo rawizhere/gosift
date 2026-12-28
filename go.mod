@@ -3,7 +3,7 @@ module github.com/rawizhere/gosift
 go 1.27.5
 
 require (
-	github.com/bogdanfinn/fhttp v0.7.3
+	github.com/bogdanfinn/fhttp v0.7.4
 	github.com/bogdanfinn/tls-client v1.16.0
 	github.com/caarlos0/env/v11 v11.4.1
 	github.com/mymmrac/telego v1.12.1
@@ -21,7 +21,7 @@ require (
 	github.com/bdandy/go-errors v1.2.2 // indirect
 	github.com/bdandy/go-socks4 v1.2.3 // indirect
 	github.com/bogdanfinn/quic-go-utls v1.0.10-utls // indirect
-	github.com/bogdanfinn/utls v1.8.2-barnius // indirect
+	github.com/bogdanfinn/utls v1.8.3-barnius // indirect
 	github.com/bogdanfinn/websocket v1.5.6-barnius // indirect
 	github.com/bytedance/gopkg v0.1.3 // indirect
 	github.com/bytedance/sonic v1.15.3 // indirect
